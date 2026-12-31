@@ -1,3 +1,4 @@
 ---
 # tasks file for sa-acme-sh
-  - include_tasks: tasks_acme_sh.yml
+- name: Provision acme.sh
+  ansible.builtin.include_tasks: tasks_acme_sh.yml

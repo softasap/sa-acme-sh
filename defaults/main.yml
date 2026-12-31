@@ -1,41 +1,88 @@
 ---
 # defaults file for sa-acme-sh
 
-# defaults file for sa-dehydrated
+role_dir: "{{ role_path }}"
 
-  role_dir: "{{role_path}}"
+# Installation layout (kept from the legacy role: dedicated system user `le`
+# with its home as the acme.sh working directory)
+le_base_install_dir: /opt
+# git clone of the upstream repo at the pinned tag (canonical install path:
+# git clone + `acme.sh --install`; https://get.acme.sh would install a
+# floating latest and break converge determinism)
+le_src_dir: "{{ le_base_install_dir }}/acme.sh"
+le_install_dir: "{{ le_base_install_dir }}/letsencrypt"
+le_config_dir: "{{ le_install_dir }}"
+le_wellknown_path: "/var/www/.well-known/acme-challenge"
 
-  # Installation directory
-  le_base_install_dir: /opt
-  le_install_dir: "{{ le_base_install_dir }}/letsencrypt"
-  le_config_dir: "{{ le_install_dir }}"
-  le_wellknown_path: "/var/www/.well-known/acme-challenge"
+# upstream moved: Neilpang/acme.sh -> acmesh-official/acme.sh
+acmesh_repo: "https://github.com/acmesh-official/acme.sh.git"
+# legacy default was 2.8.3 (2019-era, cloned from the dead Neilpang archive URL)
+acmesh_version: "3.1.8"
+# run `acme.sh --upgrade` (pulls latest release from upstream) when true
+acmesh_upgrade: false
 
-  acmesh_version: 2.8.3
+# ACME account / CA selection
+# when set, the account is registered with the CA during converge
+le_account_email: ""
+# --server value: CA shorthand (letsencrypt, letsencrypt_test, zerossl,
+# google, googletest, sslcom, actalis) or a full directory URL.
+# Legacy default was unset (2018: Let's Encrypt was the only CA); modern
+# acme.sh defaults to ZeroSSL which requires an account email, so the role
+# pins Let's Encrypt production to keep the out-of-box path working.
+# Set to "" to restore the acme.sh built-in default.
+le_ca: "letsencrypt"
 
-  le_config_properties: []
-    # - {regexp: "^export GD_Key=*", line: "export GD_Key=HIHI"}
-    # - {regexp: "^export GD_Secret=*", line: "export GD_Secret=HAHA"}
+le_config_properties: []
+  # - {regexp: "^export GD_Key=*", line: "export GD_Key=HIHI"}
+  # - {regexp: "^export GD_Secret=*", line: "export GD_Secret=HAHA"}
 
-  le_overrides:
-    - apache
-    - nginx
-    - haproxy
+le_overrides:
+  - apache
+  - nginx
+  - haproxy
 
-  # Let's Encrypt CA URL
-  #le_ca:         "https://acme-staging-v02.api.letsencrypt.org/directory"
+# Setup cron job (installed by `acme.sh --install` itself into the `le`
+# user's crontab — the current-version renewal mechanic)
+option_setup_cron: true
+# Force certificates generation for {{ le_domains }} on every converge
+option_run_once: true
 
-  # Setup crob job
-  option_setup_cron: true
-  # Force certificates generation
-  option_run_once:   true
-  # Leave prolongation endpoint website
-  option_leave_prolongation_endpoint: false
+# Domain list
+le_domains: []
+#  - {
+#      names: "voronenko.net www.voronenko.net",
+#      ssl_install_path: "/etc/nginx/ssl",
+#      reloadcmd: "sudo /usr/sbin/service nginx reload"
+#    }
 
-  # Domain list
-  le_domains: []
-#    - {
-#        names: "voronenko.net www.voronenko.net",
-#        nginx_config: "/etc/nginx/sites-available/voronenko_net"
-#      }
+# env pinned on every acme.sh invocation: makes the wrapper, the cron
+# entry and ansible tasks resolve the same working/config/cert dirs
+# (CERT_HOME is persisted into account.conf by --install, so the renewal
+# cron scans the same cert store)
+acmesh_env:
+  LE_WORKING_DIR: "{{ le_install_dir }}"
+  LE_CONFIG_HOME: "{{ le_config_dir }}"
+  CERT_HOME: "{{ le_install_dir }}/certs"
 
+# per-family dependency packages (cron daemon: cron on Debian, cronie on EL,
+# busybox crond built-in on Alpine)
+acmesh_packages_map:
+  Debian:
+    - curl
+    - socat
+    - git
+    - cron
+    - openssl
+  RedHat:
+    - curl
+    - socat
+    - git
+    - cronie
+    - openssl
+    - bash
+  Alpine:
+    - curl
+    - socat
+    - git
+    - openssl
+acmesh_packages: "{{ acmesh_packages_map[ansible_os_family] | default(acmesh_packages_map['Debian']) }}"
