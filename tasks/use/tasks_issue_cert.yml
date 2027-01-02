@@ -1,58 +1,83 @@
 ---
+# Issue + install one certificate from cert_config:
+#   names:            list of domains (first is the primary)
+#   dns:              optional DNS provider (dns_gd, dns_cf, ...)
+#   pre_params:       optional flags before --issue (e.g. --webroot /var/www/)
+#   post_params:      optional flags after --issue (e.g. --keylength ec-256)
+#   ssl_install_path: when defined, install-cert copies to this dir
+#   certname:         optional base name for installed files (default: primary)
+#   reloadcmd:        optional command run after install/renewal
+# Re-running `--issue` on an unchanged, unexpired cert skips upstream
+# ("Skip, Next renewal time is ..."), so converge stays idempotent.
 
-  - debug: var="cert_config"
+- name: LetsEncrypt | Display certificate config
+  ansible.builtin.debug:
+    var: cert_config
 
-  - name: LetsEncrypt | template domain registration script
-    template:
-      src: templates/issue_cert.sh.j2
-      dest: /tmp/issue_cert.sh
-      mode: "u=rwx,g=rx,o=rx"
-    tags:
-      - letsencrypt
+- name: LetsEncrypt | template domain registration script
+  ansible.builtin.template:
+    src: templates/issue_cert.sh.j2
+    dest: /tmp/issue_cert.sh
+    mode: "u=rwx,g=rx,o=rx"
+  tags:
+    - letsencrypt
 
-  - name: LetsEncrypt | execute issue certs script
-    command: /tmp/issue_cert.sh
-    register: reg_result
-    ignore_errors: true
-    changed_when: False
-    become: yes
-    become_user: le
-    tags:
-      - letsencrypt
+- name: LetsEncrypt | execute issue certs script
+  ansible.builtin.command: /tmp/issue_cert.sh
+  register: reg_result
+  ignore_errors: true
+  changed_when: false
+  become: true
+  become_user: le
+  # CA issuance is a network-heavy flow (challenge polling) — bounded
+  async: 600
+  poll: 30
+  tags:
+    - letsencrypt
 
-  - debug: var="reg_result"
+- name: LetsEncrypt | show issue result
+  ansible.builtin.debug:
+    var: reg_result
 
-  - block:
-      - block:
+- name: LetsEncrypt | install certificate block
+  # legacy scheme gate: only the classic crt/key ("key_crt") layout is
+  # supported; any other declared scheme skips the install-cert step
+  when: cert_config.ssl_install_path is defined and (("scheme" not in cert_config) or (cert_config["scheme"] == "key_crt"))
+  block:
+    - name: LetsEncrypt | Ensure ssl_install_path dir exists
+      ansible.builtin.file:
+        path: "{{ cert_config['ssl_install_path'] }}"
+        state: directory
+        owner: le
+        group: root
+        mode: "u=rwx,g=rwx,o="
+      become: true
+      tags:
+        - letsencrypt
 
-          - name: LetsEncrypt | Ensure ssl_install_path dir exists
-            file: path="{{ cert_config["ssl_install_path"] }}" state="directory" owner="le" group="root" mode="u=rwx,g=rwx,o="
-            become: yes
-            tags:
-              - letsencrypt
+    - name: LetsEncrypt | detect primary domain
+      ansible.builtin.set_fact:
+        cert_primary_domain: "{{ cert_config['names'][0] }}"
+        cert_primary_name: "{{ cert_config['certname'] if ('certname' in cert_config) else cert_config['names'][0] }}"
 
-          - name: LetsEncrypt | detect primary domain
-            set_fact:
-              cert_primary_domain: "{{ cert_config['names'][0] }}"
-              cert_primary_name: "{{ cert_config['certname'] if ('certname' in cert_config) else cert_config['names'][0] }}"
+    - name: LetsEncrypt | template certificates installation script
+      ansible.builtin.template:
+        src: templates/install_cert.sh.j2
+        dest: /tmp/install_cert.sh
+        mode: "u=rwx,g=rx,o=rx"
+      tags:
+        - letsencrypt
 
-          - name: LetsEncrypt | template certificates installation script
-            template:
-              src: templates/install_cert.sh.j2
-              dest: /tmp/install_cert.sh
-              mode: "u=rwx,g=rx,o=rx"
-            tags:
-              - letsencrypt
+    - name: LetsEncrypt | execute cert installation script
+      ansible.builtin.command: /tmp/install_cert.sh
+      register: install_result
+      ignore_errors: true
+      changed_when: false
+      become: true
+      become_user: le
+      tags:
+        - letsencrypt
 
-          - name: LetsEncrypt | execute cert installation script
-            command: /tmp/install_cert.sh
-            register: reg_result
-            ignore_errors: true
-            become: yes
-            become_user: le
-            tags:
-              - letsencrypt
-
-        when: ("scheme" not in cert_config) or (cert_config["scheme"] == "key_crt")
-
-    when: cert_config.ssl_install_path is defined
+    - name: LetsEncrypt | show install result
+      ansible.builtin.debug:
+        var: install_result
