@@ -1,151 +1,244 @@
 ---
-  - name: Lets Encrypt | Install dependencies
-    package:
-      name: "{{ item }}"
-    with_items:
-      - curl
-      - socat
-    become: yes
-    tags:
-      - letsencrypt
+# acme.sh provisioning (upstream: acmesh-official/acme.sh)
+# All acme.sh invocations run as the dedicated `le` user with the working /
+# config / cert-home env pinned (see acmesh_env in defaults) — the env is
+# what makes every entry point (wrapper, cron entry, ansible tasks) resolve
+# the same directories; CERT_HOME is additionally persisted into
+# account.conf by `--install` so the renewal cron scans the right tree.
 
-  - name: Lets Encrypt | Create user and home directory
-    user:
-      name:       "le"
-      shell:      "/bin/bash"
-      system:     "yes"
-      home:       "{{ le_install_dir }}"
-      createhome: True
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Install dependencies
+  ansible.builtin.package:
+    name: "{{ acmesh_packages }}"
+    state: present
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Create letsencrypt '.acme-challenges'  directory
-    file:
-      path:  "{{ le_wellknown_path }}"
-      owner: le
-      group: le
-      state: directory
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Ensure sudoers include directory exists
+  ansible.builtin.file:
+    path: /etc/sudoers.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | config dir
-    file:
-      dest: '{{ le_config_dir }}'
-      owner: 'le'
-      group: 'le'
-      mode: "u=rwx,g=rx,o="
-      state: directory
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Create system group le
+  ansible.builtin.group:
+    name: le
+    system: true
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Download distribution
-    get_url:
-      url: "https://github.com/Neilpang/acme.sh/archive/{{ acmesh_version }}.tar.gz"
-      dest: '/tmp/{{ acmesh_version }}.tar.gz'
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Create user and home directory
+  ansible.builtin.user:
+    name: le
+    group: le
+    # Alpine ships busybox ash only; bash exists on the other families
+    shell: "{{ '/bin/bash' if ansible_os_family != 'Alpine' else '/bin/sh' }}"
+    system: true
+    home: "{{ le_install_dir }}"
+    createhome: true
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Unpack distribution
-    unarchive:
-      src: "/tmp/{{ acmesh_version }}.tar.gz"
-      dest: '{{ le_base_install_dir }}'
-      remote_src: yes
-      owner: 'le'
-      group: 'le'
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Create letsencrypt '.acme-challenges' directory
+  ansible.builtin.file:
+    path: "{{ le_wellknown_path }}"
+    owner: le
+    group: le
+    mode: "0755"
+    state: directory
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Copy current version
-    shell: "cp -r  {{ le_base_install_dir }}/acme.sh-{{ acmesh_version }}/* {{ le_install_dir }}"
-    changed_when: False
-    become: yes
-    become_user: le
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | config dir
+  ansible.builtin.file:
+    dest: "{{ le_config_dir }}"
+    owner: le
+    group: le
+    mode: "u=rwx,g=rx,o="
+    state: directory
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | sudoers rules
-    template:
-      src: "{{ role_dir }}/templates/{{ item }}.overrides.j2"
-      dest: "/etc/sudoers.d/{{ item }}.overrides"
-    with_items: "{{ le_overrides }}"
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Clone upstream at the pinned version
+  ansible.builtin.git:
+    repo: "{{ acmesh_repo }}"
+    dest: "{{ le_src_dir }}"
+    version: "{{ acmesh_version }}"
+    depth: 1
+  become: true
+  # network task (github clone) — bounded so a hang fails loudly
+  async: 600
+  poll: 15
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | template configuration
-    template:
-      src: "{{ role_dir }}/templates/acme.conf.j2"
-      dest: "{{ le_config_dir }}/acme.conf"
-    with_items: "{{ le_overrides }}"
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Check for previous install
+  ansible.builtin.stat:
+    path: "{{ le_install_dir }}/acme.sh"
+  become: true
+  register: acme_install_pre
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Patch basic settings in {{ le_config_dir }}/acme.conf
-    lineinfile:
-        dest: "{{ le_config_dir }}/acme.conf"
-        regexp: "{{ item.regexp }}"
-        line: "{{ item.line }}"
-        insertafter: "{{ item.insertafter | default('EOF') }}"
-    with_items: "{{ le_config_properties | default([]) }}"
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Run acme.sh --install (working dir, config home, cron)
+  ansible.builtin.command: >-
+    {{ le_src_dir }}/acme.sh --install
+    {{ '--nocron' if not option_setup_cron else '' }}
+    {{ ('--accountemail ' ~ le_account_email) if le_account_email else '' }}
+  environment: "{{ acmesh_env }}"
+  become: true
+  become_user: le
+  # install() copies the entry script from its CWD (`cp acme.sh ...`) —
+  # run from the clone dir, exactly like the upstream docs' `cd acme.sh &&
+  # ./acme.sh --install`
+  args:
+    chdir: "{{ le_src_dir }}"
+  register: acme_install_result
+  # `--install` is safe to re-run (re-copies the binary, refreshes the cron
+  # entry, keeps account.conf); report a change only on first install
+  changed_when: not acme_install_pre.stat.exists
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Link binary globally
-    template:
-      src: "{{ role_dir }}/templates/acme.sh.j2"
-      dest: "/usr/local/bin/acme.sh"
-      mode: "u=rwx,g=rx,o=rx"
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Optionally upgrade to the latest upstream release
+  ansible.builtin.command: "{{ le_install_dir }}/acme.sh --upgrade"
+  environment: "{{ acmesh_env }}"
+  become: true
+  become_user: le
+  register: acme_upgrade_result
+  # same CWD contract as --install (relative copy of the entry script)
+  args:
+    chdir: "{{ le_src_dir }}"
+  when: acmesh_upgrade | bool
+  # network task (upstream fetch) — bounded
+  async: 600
+  poll: 15
+  # upstream prints "Already up to date!" when the pin matches latest
+  changed_when: "'Already up to date' not in acme_upgrade_result.stdout"
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Setup cron
-    package:
-      name: cron
-      state: present
-    become: yes
-    when: option_setup_cron
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | sudoers rules for service reload hooks
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/{{ item }}.overrides.j2"
+    dest: "/etc/sudoers.d/{{ item }}.overrides"
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s
+  with_items: "{{ le_overrides }}"
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | Setup cron
-    cron:
-      name:   "lets encrypt cron"
-      minute: "0"
-      hour:   "1"
-      job:    "/usr/local/bin/acme.sh --cron > {{ le_install_dir }}/cron.log"
-    become: yes
-    become_user: le
-    when: option_setup_cron
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | template configuration
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/acme.conf.j2"
+    dest: "{{ le_config_dir }}/acme.conf"
+    owner: le
+    group: le
+    mode: "0644"
+  become: true
+  tags:
+    - letsencrypt
 
-  - include_tasks: "use/tasks_issue_cert.yml"
-    vars:
-      cert_config: "{{ item }}"
-    with_items: "{{ le_domains }}"
-    when: option_run_once
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Patch basic settings in acme.conf
+  ansible.builtin.lineinfile:
+    dest: "{{ le_config_dir }}/acme.conf"
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    insertafter: "{{ item.insertafter | default('EOF') }}"
+  with_items: "{{ le_config_properties | default([]) }}"
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | store ansible facts | Create custom fact directory
-    file:
-      path: "/etc/ansible/facts.d"
-      state: "directory"
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Link binary globally
+  ansible.builtin.template:
+    src: "{{ role_dir }}/templates/acme.sh.j2"
+    dest: "/usr/local/bin/acme.sh"
+    mode: "u=rwx,g=rx,o=rx"
+  become: true
+  tags:
+    - letsencrypt
 
-  - name: Lets Encrypt | store ansible facts | Store facts
-    template:
-      src: templates/sa_role.fact.j2
-      dest: /etc/ansible/facts.d/sa-acme-ss.fact
-    become: yes
-    tags:
-      - letsencrypt
+- name: Lets Encrypt | Ensure cron daemon enabled (Alpine OpenRC)
+  ansible.builtin.command: rc-update add crond default
+  when: ansible_os_family == 'Alpine' and option_setup_cron
+  changed_when: false
+  become: true
+  tags:
+    - letsencrypt
+
+- name: Lets Encrypt | Ensure cron daemon running (Alpine OpenRC)
+  ansible.builtin.service:
+    name: crond
+    state: started
+    enabled: true
+  when: ansible_os_family == 'Alpine' and option_setup_cron
+  become: true
+  tags:
+    - letsencrypt
+
+- name: Lets Encrypt | Register ACME account
+  ansible.builtin.command: >-
+    {{ le_install_dir }}/acme.sh --register-account
+    {{ ('-m ' ~ le_account_email) if le_account_email else '' }}
+    {{ ('--server ' ~ le_ca) if le_ca else '' }}
+  environment: "{{ acmesh_env }}"
+  become: true
+  become_user: le
+  register: acme_register_result
+  when: le_account_email | length > 0
+  # re-registering with the saved account key is idempotent upstream
+  # ("Registered" on 201 / "Already registered" on 409); the CA round trip
+  # is a network call — bounded so a hang fails loudly
+  changed_when: false
+  async: 300
+  poll: 15
+  tags:
+    - letsencrypt
+
+- name: Report ACME account registration
+  ansible.builtin.debug:
+    msg: "{{ acme_register_result.stdout | default('account registration skipped (no le_account_email)') }}"
+  when: le_account_email | length > 0
+  changed_when: false
+  tags:
+    - letsencrypt
+
+- name: Lets Encrypt | Issue certificates for the configured domains
+  ansible.builtin.include_tasks: "use/tasks_issue_cert.yml"
+  vars:
+    cert_config: "{{ item }}"
+  with_items: "{{ le_domains }}"
+  when: option_run_once
+  tags:
+    - letsencrypt
+
+- name: Lets Encrypt | store ansible facts | Create custom fact directory
+  ansible.builtin.file:
+    path: /etc/ansible/facts.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  tags:
+    - letsencrypt
+
+- name: Lets Encrypt | store ansible facts | Store facts
+  ansible.builtin.template:
+    src: templates/sa_role.fact.j2
+    dest: /etc/ansible/facts.d/sa-acme-sh.fact
+    mode: "0644"
+  become: true
+  tags:
+    - letsencrypt

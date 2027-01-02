@@ -1,0 +1,134 @@
+---
+# Verify sa-acme-sh (docker): same checks as the default scenario — pinned
+# acme.sh, wrapper, cron entry, sudoers overrides and the GOLD live account
+# round trip against the LE staging endpoint (containers have outbound
+# HTTPS). No systemd-dependent assertions here: containers may lack systemd
+# as PID 1 (the role's cron-daemon service tasks are package-level, and the
+# crontab entry itself is inspectable without a running daemon).
+- name: Verify sa-acme-sh installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    # verify is a separate play — role defaults and include_role vars are
+    # NOT loaded here (sa-pm2 lesson), hence the mirrors below.
+    docker_test: true
+    acmesh_version: "3.1.8" # keep in sync with the role default pin
+    le_account_email: "molecule-sa-acme-sh@softasap.com"
+    le_ca: "letsencrypt_test"
+    le_install_dir: "/opt/letsencrypt"
+    le_config_dir: "/opt/letsencrypt"
+    le_wellknown_path: "/var/www/.well-known/acme-challenge"
+    acmesh_env:
+      LE_WORKING_DIR: "{{ le_install_dir }}"
+      LE_CONFIG_HOME: "{{ le_config_dir }}"
+      CERT_HOME: "{{ le_install_dir }}/certs"
+
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Stat acme.sh in the working dir
+      ansible.builtin.stat:
+        path: "{{ le_install_dir }}/acme.sh"
+      register: acme_binary
+
+    - name: Verify | Assert acme.sh installed for the le user
+      ansible.builtin.assert:
+        that:
+          - acme_binary.stat.exists
+          - acme_binary.stat.executable
+        fail_msg: "{{ le_install_dir }}/acme.sh missing or not executable"
+        success_msg: "acme.sh installed at {{ le_install_dir }}/acme.sh"
+
+    - name: Verify | acme.sh --version runs
+      ansible.builtin.command: "{{ le_install_dir }}/acme.sh --version"
+      environment: "{{ acmesh_env }}"
+      become: true
+      become_user: le
+      changed_when: false
+      register: acme_version
+
+    - name: Verify | Assert pinned acme.sh version
+      ansible.builtin.assert:
+        that:
+          - acmesh_version in acme_version.stdout
+        fail_msg: "acme.sh reported '{{ acme_version.stdout | trim }}', expected pinned {{ acmesh_version }}"
+        success_msg: "acme.sh {{ acme_version.stdout | trim | regex_replace('\n', ' ') }} matches the pin {{ acmesh_version }}"
+
+    - name: Verify | Renewal cron entry for the le user
+      ansible.builtin.command: crontab -l
+      become: true
+      become_user: le
+      changed_when: false
+      failed_when: false
+      register: le_crontab
+
+    - name: Verify | Assert acme.sh renewal cron installed
+      ansible.builtin.assert:
+        that:
+          - "'acme.sh --cron' in le_crontab.stdout"
+          - "'--home' in le_crontab.stdout"
+        fail_msg: "acme.sh renewal cron entry missing from le's crontab"
+        success_msg: "renewal cron entry installed (acme.sh --cron --home {{ le_install_dir }})"
+
+    - name: Verify | account.conf saved by the role
+      ansible.builtin.stat:
+        path: "{{ le_config_dir }}/account.conf"
+      register: account_conf
+
+    - name: Verify | Assert account.conf holds the account email + cert home
+      ansible.builtin.command: >-
+        grep -c -E '^(ACCOUNT_EMAIL=|CERT_HOME=)'
+        {{ le_config_dir }}/account.conf
+      changed_when: false
+      register: account_grep
+
+    - name: Verify | Assert account.conf exists with email + cert home
+      ansible.builtin.assert:
+        that:
+          - account_conf.stat.exists
+          - account_grep.rc == 0
+          - account_grep.stdout | int >= 2
+        fail_msg: "account.conf missing or does not hold ACCOUNT_EMAIL / CERT_HOME"
+        success_msg: "account.conf holds the ACME account config"
+
+    - name: Verify | Find CA account state saved by registration
+      ansible.builtin.find:
+        paths: "{{ le_config_dir }}/ca"
+        patterns:
+          - account.json
+          - account.key
+        recurse: true
+      register: ca_account_state
+
+    - name: Verify | Assert registered account state on disk
+      ansible.builtin.assert:
+        that:
+          - ca_account_state.files | length >= 2
+        fail_msg: "account.key/account.json not found under {{ le_config_dir }}/ca — registration did not persist"
+        success_msg: "CA account state persisted ({{ ca_account_state.files | map(attribute='path') | join(', ') }})"
+
+    # GOLD live round trip against the real staging CA
+    - name: Verify | GOLD re-validate account against the staging CA
+      ansible.builtin.command: >-
+        {{ le_install_dir }}/acme.sh --register-account
+        -m {{ le_account_email }} --server {{ le_ca }}
+      environment: "{{ acmesh_env }}"
+      become: true
+      become_user: le
+      changed_when: false
+      register: gold_register
+
+    - name: Verify | Assert live CA interaction succeeded
+      ansible.builtin.assert:
+        that:
+          - gold_register.rc == 0
+          - "('Already registered' in gold_register.stdout) or ('Registered' in gold_register.stdout)"
+        fail_msg: "live staging CA round trip failed: rc={{ gold_register.rc }} {{ gold_register.stdout | default('') }} {{ gold_register.stderr | default('') }}"
+        success_msg: "GOLD: live ACME account round trip against {{ le_ca }} confirmed"
+
+    - name: Verify | Report installed acme.sh version
+      ansible.builtin.debug:
+        msg: "acme.sh {{ acmesh_version }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }})"
