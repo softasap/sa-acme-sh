@@ -203,6 +203,12 @@ GitHub Actions (`.github/workflows/ci.yml`).
 Dropped legacy knobs: `option_leave_prolongation_endpoint` (declared in the
 legacy defaults, never referenced by any task).
 
+## Migration notes
+
+### From 0.3.0
+
+- `option_leave_prolongation_endpoint` — removed. Never read by any task, so setting it had no effect; there is nothing to replace.
+
 Copyright and license
 ---------------------
 
